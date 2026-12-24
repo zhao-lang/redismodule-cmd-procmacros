@@ -4,7 +4,7 @@ extern crate proc_macro;
 use proc_macro::TokenStream;
 
 use syn::parse::{Parser};
-use syn::{ Expr, ItemConst, Token, punctuated};
+use syn::{ Error, Expr, ItemConst, Token, punctuated};
 
 use std::fs::{OpenOptions, create_dir_all, remove_file};
 use std::io::prelude::*;
@@ -29,15 +29,28 @@ struct Arg {
 
 #[proc_macro_attribute]
 pub fn rediscmd_doc(attr: TokenStream, item: TokenStream) -> TokenStream {
+    match generate_doc(&attr, item.clone()) {
+        Ok(()) => item,
+        Err(e) => {
+            // report the error at the offending tokens, but keep the item so
+            // that uses of it don't produce further errors
+            let mut tokens = TokenStream::from(e.to_compile_error());
+            tokens.extend(item);
+            tokens
+        }
+    }
+}
+
+fn generate_doc(attr: &TokenStream, item: TokenStream) -> syn::Result<()> {
     let mut output = String::new();
 
-    let parsed: ItemConst = syn::parse(item.clone()).unwrap();
+    let parsed: ItemConst = syn::parse(item)?;
     match *parsed.expr {
         Expr::Macro(mac) => {
             for token in mac.mac.tokens.into_iter() {
                 match token {
                     proc_macro2::TokenTree::Group(g) => {
-                        let cmd = parse_command(g.stream());
+                        let cmd = parse_command(g.stream())?;
                         output = stringify_command(cmd);
                     },
                     _ => ()
@@ -69,10 +82,10 @@ pub fn rediscmd_doc(attr: TokenStream, item: TokenStream) -> TokenStream {
         eprintln!("Couldn't write to file: {}", e);
     };
 
-    item
+    Ok(())
 }
 
-fn parse_command(tokens: proc_macro2::TokenStream) -> Command {
+fn parse_command(tokens: proc_macro2::TokenStream) -> syn::Result<Command> {
     let mut name = String::new();
     let mut desc = String::new();
     let mut args: Vec<Arg> = Vec::new();
@@ -90,136 +103,96 @@ fn parse_command(tokens: proc_macro2::TokenStream) -> Command {
                 pos += 1
             },
             proc_macro2::TokenTree::Group(g) => {
-                args = parse_args(g.stream());
+                args = parse_args(g.stream())?;
             },
             _ => ()
         }
     }
 
-    Command {
+    Ok(Command {
         name,
         desc,
         args,
-    }
+    })
 }
 
-fn parse_args(tokens: proc_macro2::TokenStream) -> Vec<Arg> {
+fn parse_args(tokens: proc_macro2::TokenStream) -> syn::Result<Vec<Arg>> {
     let mut args: Vec<Arg> = Vec::new();
 
     for tt in tokens.into_iter() {
         match tt {
-            proc_macro2::TokenTree::Group(g) => {
-                let parser = punctuated::Punctuated::<Expr, Token![,]>::parse_terminated;
-                let parsed = parser.parse2(g.stream()).unwrap();
-
-                let mut name = String::new();
-                let mut desc = String::new();
-                let mut arg_type = String::new();
-                let mut data_type = String::new();
-                let mut kind = String::new();
-                let mut optional = true;
-
-                let mut cursor= parsed.iter();
-
-                let name_expr = cursor.next().unwrap();
-                match name_expr {
-                    Expr::Lit(l) => {
-                        match &l.lit {
-                            syn::Lit::Str(s) => name = s.value(),
-                            _ => ()
-                        }
-                    }
-                    _ => ()
-                }
-
-                let desc_expr = cursor.next().unwrap();
-                match desc_expr {
-                    Expr::Lit(l) => {
-                        match &l.lit {
-                            syn::Lit::Str(s) => desc = s.value(),
-                            _ => ()
-                        }
-                    }
-                    _ => ()
-                }
-
-                let at_expr = cursor.next().unwrap();
-                match at_expr {
-                    Expr::Path(p) => {
-                        let mut segs = p.path.segments.iter();
-                        match segs.next() {
-                            Some(seg) => {
-                                if &seg.ident.to_string() == "ArgType" {
-                                    if let Some(t) = segs.next() {
-                                        arg_type = t.ident.to_string();
-                                    }
-                                }
-                            }
-                            None => ()
-                        }
-                    }
-                    _ => ()
-                }
-
-                let dt_expr = cursor.next().unwrap();
-                match dt_expr {
-                    Expr::Path(p) => {
-                        let mut segs = p.path.segments.iter();
-                        if let Some(seg) = segs.next() {
-                            data_type = seg.ident.to_string();
-                        }
-                    }
-                    _ => ()
-                }
-
-                let kind_expr = cursor.next().unwrap();
-                match kind_expr {
-                    Expr::Path(p) => {
-                        let mut segs = p.path.segments.iter();
-                        match segs.next() {
-                            Some(seg) => {
-                                if &seg.ident.to_string() == "Collection" {
-                                    if let Some(t) = segs.next() {
-                                        kind = t.ident.to_string();
-                                    }
-                                }
-                            }
-                            None => ()
-                        }
-                    }
-                    _ => ()
-                }
-
-                let default_expr = cursor.next().unwrap();
-                match default_expr {
-                    Expr::Path(p) => {
-                        let mut segs = p.path.segments.iter();
-                        match segs.next() {
-                            Some(seg) => {
-                                if &seg.ident.to_string() == "None" {
-                                    optional = false;
-                                }
-                            }
-                            None => ()
-                        }
-                    }
-                    _ => ()
-                }
-
-                args.push(Arg {
-                    name,
-                    desc,
-                    arg_type,
-                    data_type,
-                    kind,
-                    optional,
-                })
-            },
+            proc_macro2::TokenTree::Group(g) => args.push(parse_arg(g)?),
             _ => ()
         }
     }
 
-    args
+    Ok(args)
+}
+
+fn parse_arg(group: proc_macro2::Group) -> syn::Result<Arg> {
+    let parser = punctuated::Punctuated::<Expr, Token![,]>::parse_terminated;
+    let parsed = parser.parse2(group.stream())?;
+
+    let mut cursor = parsed.iter();
+    let mut next_field = |field: &str| {
+        cursor.next().ok_or_else(|| {
+            Error::new(group.span(), format!("argument is missing its {}", field))
+        })
+    };
+
+    let name = parse_str(next_field("name")?, "name")?;
+    let desc = parse_str(next_field("description")?, "description")?;
+    let arg_type = parse_variant(next_field("argument type")?, "ArgType")?;
+    let data_type = parse_data_type(next_field("data type")?)?;
+    let kind = parse_variant(next_field("collection kind")?, "Collection")?;
+    let optional = match next_field("default value")? {
+        Expr::Path(p) => p.path.segments.first().map_or(true, |seg| seg.ident != "None"),
+        _ => true,
+    };
+
+    Ok(Arg {
+        name,
+        desc,
+        arg_type,
+        data_type,
+        kind,
+        optional,
+    })
+}
+
+fn parse_str(expr: &Expr, field: &str) -> syn::Result<String> {
+    if let Expr::Lit(l) = expr {
+        if let syn::Lit::Str(s) = &l.lit {
+            return Ok(s.value());
+        }
+    }
+
+    Err(Error::new_spanned(expr, format!("argument {} must be a string literal", field)))
+}
+
+// Parses `Enum::Variant`, optionally qualified (`some_crate::Enum::Variant`),
+// and returns the variant's name.
+fn parse_variant(expr: &Expr, enum_name: &str) -> syn::Result<String> {
+    if let Expr::Path(p) = expr {
+        let mut segs = p.path.segments.iter().rev();
+        if let (Some(variant), Some(parent)) = (segs.next(), segs.next()) {
+            if parent.ident == enum_name {
+                return Ok(variant.ident.to_string());
+            }
+        }
+    }
+
+    Err(Error::new_spanned(expr, format!("expected a variant of `{0}`, written as `{0}::Variant`", enum_name)))
+}
+
+fn parse_data_type(expr: &Expr) -> syn::Result<String> {
+    if let Expr::Path(p) = expr {
+        if let Some(seg) = p.path.segments.first() {
+            return Ok(seg.ident.to_string());
+        }
+    }
+
+    Err(Error::new_spanned(expr, "argument data type must be a type name"))
 }
 
 fn stringify_command(cmd: Command) -> String {
@@ -294,7 +267,7 @@ mod tests {
     fn parse_args_reads_every_field() {
         let args = parse_args(tokens(
             r#"["key", "the key", ArgType::Kwarg, u64, Collection::Vec, None]"#,
-        ));
+        )).unwrap();
 
         assert_eq!(args.len(), 1);
         assert_eq!(args[0].name, "key");
@@ -312,7 +285,7 @@ mod tests {
             ["a", "", ArgType::Arg, u64, Collection::Unit, Some(1)],
             ["b", "", ArgType::Arg, u64, Collection::Unit, DEFAULT],
             "#,
-        ));
+        )).unwrap();
 
         assert_eq!(args.len(), 2);
         assert!(args[0].optional);
@@ -326,33 +299,62 @@ mod tests {
             ["first", "", ArgType::Arg, String, Collection::Unit, None],
             ["second", "", ArgType::Arg, String, Collection::Unit, None],
             "#,
-        ));
+        )).unwrap();
 
         let names: Vec<&str> = args.iter().map(|a| a.name.as_str()).collect();
         assert_eq!(names, ["first", "second"]);
     }
 
     #[test]
-    fn parse_args_leaves_unrecognized_values_empty() {
-        let args = parse_args(tokens("[1, 2, Other::Arg, 3, Other::Vec, None]"));
+    fn parse_args_accepts_qualified_paths() {
+        let args = parse_args(tokens(
+            r#"["a", "", redismodule_cmd::ArgType::Kwarg, u64, redismodule_cmd::Collection::Vec, None]"#,
+        )).unwrap();
 
-        assert_eq!(args.len(), 1);
-        assert_eq!(args[0].name, "");
-        assert_eq!(args[0].desc, "");
-        assert_eq!(args[0].arg_type, "");
-        assert_eq!(args[0].data_type, "");
-        assert_eq!(args[0].kind, "");
+        assert_eq!(args[0].arg_type, "Kwarg");
+        assert_eq!(args[0].kind, "Vec");
+    }
+
+    #[test]
+    fn parse_args_rejects_unrecognized_values() {
+        let cases = [
+            (r#"[1, "", ArgType::Arg, u64, Collection::Unit, None]"#, "argument name must be a string literal"),
+            (r#"["a", 2, ArgType::Arg, u64, Collection::Unit, None]"#, "argument description must be a string literal"),
+            (r#"["a", "", Other::Arg, u64, Collection::Unit, None]"#, "expected a variant of `ArgType`, written as `ArgType::Variant`"),
+            (r#"["a", "", ArgType, u64, Collection::Unit, None]"#, "expected a variant of `ArgType`, written as `ArgType::Variant`"),
+            (r#"["a", "", ArgType::Arg, 3, Collection::Unit, None]"#, "argument data type must be a type name"),
+            (r#"["a", "", ArgType::Arg, u64, Other::Vec, None]"#, "expected a variant of `Collection`, written as `Collection::Variant`"),
+        ];
+
+        for (src, message) in cases.iter() {
+            assert_eq!(parse_args(tokens(src)).unwrap_err().to_string(), *message, "{}", src);
+        }
     }
 
     #[test]
     fn parse_args_empty() {
-        assert!(parse_args(tokens("")).is_empty());
+        assert!(parse_args(tokens("")).unwrap().is_empty());
     }
 
     #[test]
-    #[should_panic]
-    fn parse_args_panics_on_missing_fields() {
-        parse_args(tokens(r#"["key", "the key"]"#));
+    fn parse_args_reports_the_missing_field() {
+        let fields = [r#""a""#, r#""""#, "ArgType::Arg", "u64", "Collection::Unit", "None"];
+        let names = ["name", "description", "argument type", "data type", "collection kind", "default value"];
+
+        for (count, name) in names.iter().enumerate() {
+            let src = format!("[{}]", fields[..count].join(", "));
+            assert_eq!(
+                parse_args(tokens(&src)).unwrap_err().to_string(),
+                format!("argument is missing its {}", name)
+            );
+        }
+    }
+
+    #[test]
+    fn parse_command_propagates_argument_errors() {
+        let err = parse_command(tokens(r#""test.set", "sets a value", [["key"]]"#)).unwrap_err();
+
+        assert_eq!(err.to_string(), "argument is missing its description");
     }
 
     #[test]
@@ -366,7 +368,7 @@ mod tests {
                 ["ttl", "expiry", ArgType::Kwarg, u64, Collection::Unit, Some(1)],
             ],
             "#,
-        ));
+        )).unwrap();
 
         // Literals keep their quotes here; stringify_command strips them.
         assert_eq!(cmd.name, r#""test.set""#);
@@ -378,7 +380,7 @@ mod tests {
 
     #[test]
     fn parse_command_without_args() {
-        let cmd = parse_command(tokens(r#""test.ping", "pings", []"#));
+        let cmd = parse_command(tokens(r#""test.ping", "pings", []"#)).unwrap();
 
         assert_eq!(cmd.name, r#""test.ping""#);
         assert!(cmd.args.is_empty());
