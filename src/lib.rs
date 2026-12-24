@@ -270,3 +270,163 @@ fn stringify_args(args: Vec<Arg>) -> String {
 
     output
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tokens(src: &str) -> proc_macro2::TokenStream {
+        src.parse().unwrap()
+    }
+
+    fn arg(name: &str, desc: &str, optional: bool) -> Arg {
+        Arg {
+            name: name.to_string(),
+            desc: desc.to_string(),
+            arg_type: "Arg".to_string(),
+            data_type: "String".to_string(),
+            kind: "Unit".to_string(),
+            optional,
+        }
+    }
+
+    #[test]
+    fn parse_args_reads_every_field() {
+        let args = parse_args(tokens(
+            r#"["key", "the key", ArgType::Kwarg, u64, Collection::Vec, None]"#,
+        ));
+
+        assert_eq!(args.len(), 1);
+        assert_eq!(args[0].name, "key");
+        assert_eq!(args[0].desc, "the key");
+        assert_eq!(args[0].arg_type, "Kwarg");
+        assert_eq!(args[0].data_type, "u64");
+        assert_eq!(args[0].kind, "Vec");
+        assert!(!args[0].optional);
+    }
+
+    #[test]
+    fn parse_args_with_default_is_optional() {
+        let args = parse_args(tokens(
+            r#"
+            ["a", "", ArgType::Arg, u64, Collection::Unit, Some(1)],
+            ["b", "", ArgType::Arg, u64, Collection::Unit, DEFAULT],
+            "#,
+        ));
+
+        assert_eq!(args.len(), 2);
+        assert!(args[0].optional);
+        assert!(args[1].optional);
+    }
+
+    #[test]
+    fn parse_args_preserves_order() {
+        let args = parse_args(tokens(
+            r#"
+            ["first", "", ArgType::Arg, String, Collection::Unit, None],
+            ["second", "", ArgType::Arg, String, Collection::Unit, None],
+            "#,
+        ));
+
+        let names: Vec<&str> = args.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["first", "second"]);
+    }
+
+    #[test]
+    fn parse_args_leaves_unrecognized_values_empty() {
+        let args = parse_args(tokens("[1, 2, Other::Arg, 3, Other::Vec, None]"));
+
+        assert_eq!(args.len(), 1);
+        assert_eq!(args[0].name, "");
+        assert_eq!(args[0].desc, "");
+        assert_eq!(args[0].arg_type, "");
+        assert_eq!(args[0].data_type, "");
+        assert_eq!(args[0].kind, "");
+    }
+
+    #[test]
+    fn parse_args_empty() {
+        assert!(parse_args(tokens("")).is_empty());
+    }
+
+    #[test]
+    #[should_panic]
+    fn parse_args_panics_on_missing_fields() {
+        parse_args(tokens(r#"["key", "the key"]"#));
+    }
+
+    #[test]
+    fn parse_command_reads_name_desc_and_args() {
+        let cmd = parse_command(tokens(
+            r#"
+            "test.set",
+            "sets a value",
+            [
+                ["key", "the key", ArgType::Arg, String, Collection::Unit, None],
+                ["ttl", "expiry", ArgType::Kwarg, u64, Collection::Unit, Some(1)],
+            ],
+            "#,
+        ));
+
+        // Literals keep their quotes here; stringify_command strips them.
+        assert_eq!(cmd.name, r#""test.set""#);
+        assert_eq!(cmd.desc, r#""sets a value""#);
+        assert_eq!(cmd.args.len(), 2);
+        assert_eq!(cmd.args[0].name, "key");
+        assert_eq!(cmd.args[1].name, "ttl");
+    }
+
+    #[test]
+    fn parse_command_without_args() {
+        let cmd = parse_command(tokens(r#""test.ping", "pings", []"#));
+
+        assert_eq!(cmd.name, r#""test.ping""#);
+        assert!(cmd.args.is_empty());
+    }
+
+    #[test]
+    fn stringify_args_marks_required_and_optional() {
+        let output = stringify_args(vec![
+            arg("key", "the key", false),
+            arg("ttl", "expiry", true),
+        ]);
+
+        assert_eq!(
+            output,
+            "\n* **KEY**: Required. the key\n\n* **TTL**: Optional. expiry\n"
+        );
+    }
+
+    #[test]
+    fn stringify_args_empty() {
+        assert_eq!(stringify_args(vec![]), "");
+    }
+
+    #[test]
+    fn stringify_command_renders_markdown() {
+        let output = stringify_command(Command {
+            name: r#""test.set""#.to_string(),
+            desc: r#""sets a value""#.to_string(),
+            args: vec![arg("key", "the key", false)],
+        });
+
+        let expected = "
+### TEST.SET
+#### Format
+```
+placeholder
+```
+#### Description
+sets a value
+#### Example
+```
+placeholder
+```
+#### Parameters
+
+* **KEY**: Required. the key
+
+";
+        assert_eq!(output, expected);
+    }
+}
